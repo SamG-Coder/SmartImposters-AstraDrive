@@ -21,7 +21,7 @@ subprocess.run([shutil.which('pwsh') or 'powershell.exe', '-NoProfile', '-Comman
 subprocess.run([str(exe), '--check-drive'], check=True)
 out = root/'release'
 out.mkdir(exist_ok=True)
-archive = out/'AstraDrive-Windows-x64-v1.0.0.zip'
+archive = out/'AstraDrive-Windows-x64-v1.0.1.zip'
 with zipfile.ZipFile(archive,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=3) as z:
     def add(path, rel):
         if not path.is_file() or path.is_symlink():

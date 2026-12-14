@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+from collections import Counter
 
 root = Path(__file__).resolve().parents[1]
 scene = root / "scene"
@@ -16,6 +17,13 @@ data = scene / "Content/Data"
 art = scene / "Art"
 with (data / "Blocks.csv").open() as f:
     placements = list(csv.reader(f))
+# Transparent layers need a placement for each parked car, including duplicates.
+for i in range(9):
+    name = f"Traffic{i}"
+    body = Counter(tuple(row[1:]) for row in placements if row[0] == name)
+    glass = Counter(tuple(row[1:]) for row in placements if row[0] == name + "_Glass")
+    if body != glass:
+        raise ValueError(f"{name} has unmatched parked body and glass transforms")
 meshes = {row[0] for row in placements} | {"GT", "GT_Glass", "Rim", "Sky", "Shade"}
 for i in range(9):
     meshes.update({f"Traffic{i}", f"Traffic{i}_Glass"})

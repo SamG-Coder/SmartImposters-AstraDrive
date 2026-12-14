@@ -2,7 +2,7 @@
 
 Drive a sports coupe from a palm-lined boulevard, across a high bridge and into the city at night. Astra Drive runs in the Akari Vulkan renderer from CityDriveTest. The Windows build uses NVIDIA® DLSS Ray Reconstruction in Quality mode.
 
-**[Download for Windows x64](https://github.com/SamG-Coder/SmartImposters-AstraDrive/releases/latest/download/AstraDrive-Windows-x64-v1.0.0.zip)** · [Release notes and checksum](https://github.com/SamG-Coder/SmartImposters-AstraDrive/releases/latest) · [Editable scene](scene/Art)
+**[Download for Windows x64](https://github.com/SamG-Coder/SmartImposters-AstraDrive/releases/latest/download/AstraDrive-Windows-x64-v1.0.1.zip)** · [Release notes and checksum](https://github.com/SamG-Coder/SmartImposters-AstraDrive/releases/latest) · [Editable scene](scene/Art)
 
 ![Astra Drive approaching the bridge, rendered in the Windows build](gallery/boulevard.png)
 
@@ -38,7 +38,7 @@ Open [Causeway.blend](scene/Art/Causeway.blend) in Blender with the rest of the 
 
 The game reads the [runtime meshes and placement tables](scene/Content/Data) and [texture maps](scene/Art/Maps). These are parallel exports of the Blender assets. Saving a change in a Blender document does not automatically regenerate a runtime file. See the [original project’s authoring tools](https://github.com/SamG-Coder/UnrealAstraTest/tree/main/UnrealAstraTest/Tools) and the [Vulkan importer](src/assets.rs).
 
-The [scene manifest](scene.json) lists 156 mesh files containing 13,268,252 triangles before instancing, 1,308 placements, 51 texture maps and 12 Blender documents. All of them are included in the download. The application uses the same route, 364 light positions, vehicle models and audio sources as the [Unreal Astra Test](https://github.com/SamG-Coder/UnrealAstraTest) scene. The renderer, camera exposure and vehicle simulation differ.
+The [scene manifest](scene.json) lists 156 mesh files containing 13,268,252 triangles before instancing, 1,386 placements (including 78 parked-car window layers), 51 texture maps and 12 Blender documents. All of them are included in the download. The application uses the same route, 364 light positions, vehicle models and audio sources as the [Unreal Astra Test](https://github.com/SamG-Coder/UnrealAstraTest) scene. The renderer, camera exposure and vehicle simulation differ.
 
 ![Side view through the cabin](gallery/cabin.png)
 
