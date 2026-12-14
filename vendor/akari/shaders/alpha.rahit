@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt.glsl"
+
+// Any-hit for alpha-masked materials (leaves, grass cards, fences): discard texels below the
+// cutoff. Runs for every ray type (primary, bounce and shadow) on non-opaque instances.
+
+hitAttributeEXT vec2 bary;
+
+// A hole in the ground (MAT_HOLES): where the app's own surface stands in for it (RealisticDrive's
+// rut patches). appRt: [0] magic 0x484F4C45 ('HOLE'), [1] x0, [2] z0 (f32), [3] tile size (f32),
+// [4] tiles across, [5] tiles along, then one bit a tile, row by row.
+bool groundHole(vec3 p) {
+    if (appRt.length() < 7 || appRt[0] != 0x484F4C45u) return false;
+    vec2 o = vec2(uintBitsToFloat(appRt[1]), uintBitsToFloat(appRt[2]));
+    float ts = uintBitsToFloat(appRt[3]);
+    ivec2 n = ivec2(appRt[4], appRt[5]);
+    ivec2 c = ivec2(floor((p.xz - o) / ts));
+    if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, n))) return false;
+    uint bit = uint(c.y * n.x + c.x);
+    return (appRt[6u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u;
+}
+
+void main() {
+    MeshInfo m = meshes[gl_InstanceCustomIndexEXT];
+    Material mat = materials[m.material];
+    if ((mat.flags & MAT_HOLES) != 0u) {
+        if (groundHole(gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT)) ignoreIntersectionEXT;
+        return;
+    }
+    // clear glass lets shadow rays (sun, moon, lamps) through
+    if ((mat.flags & MAT_GLASS) != 0u) {
+        if ((gl_IncomingRayFlagsEXT & gl_RayFlagsTerminateOnFirstHitEXT) != 0u) ignoreIntersectionEXT;
+        return;
+    }
+    if ((mat.flags & MAT_ALPHA_MASK) == 0u || m.uv == 0ul) return;
+    uvec3 tri = UVec3Ref(m.idx).v[gl_PrimitiveID];
+    vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    Vec2Ref U = Vec2Ref(m.uv);
+    vec2 uv = U.v[tri.x] * w.x + U.v[tri.y] * w.y + U.v[tri.z] * w.z;
+    float a = mat.baseColor.a;
+    if (mat.texBase != NO_TEX) {
+        // a fixed fine mip: alpha should not erode with distance (no ray cone here)
+        a *= textureLod(textures[nonuniformEXT(mat.texBase)], uv, 1.0).a;
+    }
+    if (a < mat.alphaCutoff) ignoreIntersectionEXT;
+    // Sunlight scattering through leaves (RealisticDrive): a leaf transmits a good part of the
+    // light, which scatters on through the crown, so a shadow ray is let through a leaf with a
+    // chance set by its transmission. A back-lit crown glows; inside it isn't black.
+    if ((mat.flags & MAT_FOLIAGE) != 0u && (gl_IncomingRayFlagsEXT & gl_RayFlagsTerminateOnFirstHitEXT) != 0u) {
+        uint s = pcg(gl_LaunchIDEXT.x * 1973u + gl_LaunchIDEXT.y * 9277u + uint(gl_PrimitiveID) * 26699u + g.frame.x * 7919u);
+        if (float(s) * (1.0 / 4294967296.0) < mat.transmission * 0.35) ignoreIntersectionEXT;
+    }
+}

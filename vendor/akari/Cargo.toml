@@ -1,0 +1,21 @@
+[package]
+name = "akari"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+description = "Akari Vulkan hardware ray tracing renderer"
+
+[dependencies]
+ash.workspace = true
+ash-window.workspace = true
+winit.workspace = true
+raw-window-handle.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+png.workspace = true
+fontdue.workspace = true
+gpu-allocator = { version = "0.27", default-features = false, features = ["vulkan"] }
+
+[build-dependencies]
+cc='1'

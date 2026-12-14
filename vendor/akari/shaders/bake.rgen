@@ -1,0 +1,174 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt.glsl"
+#include "imp.glsl"
+#define LAWN_BAKE_ONLY
+#include "lawn.glsl"
+
+// Impostor bake: one launch per texel of one view (x, y) and view (z). Orthographic rays are
+// traced through a TLAS holding just the full-detail plant, with the same closest- and any-hit
+// shaders as the frame (so the impostor has exactly the plant's materials and cut-outs).
+// The variant being baked is imps[g.opts.w].
+// Outputs: albedo (rgba8: sqrt(albedo), leafiness), normal / depth (rgba16f: octahedral normal
+// in plant space, depth along the view in [0,1], coverage).
+
+layout(set = 0, binding = 8, rgba8) uniform writeonly image2D bakeAlbedo;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D bakeND;
+// Visibility (SmartImposter's visibility atlas): x = sky seen (cosine-weighted about up), y =
+// normal spread (length of the averaged normal: 1 = a flat surface, ~0.5 = leaves facing every
+// way), z = traced ambient occlusion.
+layout(set = 0, binding = 10, rgba8) uniform writeonly image2D bakeVis;
+
+layout(location = 0) rayPayloadEXT Hit pl;
+layout(location = 1) rayPayloadEXT uint vis;
+
+const uint AO_RAYS = 3u;
+const uint VIS_RAYS = 4u;
+
+vec3 cosineAround(vec3 n, inout uint s) {
+    float u1 = rnd(s), u2 = rnd(s);
+    float r = sqrt(u1), ph = 6.2831853 * u2;
+    vec3 t = abs(n.y) < 0.999 ? normalize(cross(vec3(0.0, 1.0, 0.0), n)) : vec3(1.0, 0.0, 0.0);
+    vec3 b = cross(n, t);
+    return normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1.0 - u1, 0.0)));
+}
+vec3 uniformSphere(inout uint s) {
+    float z = rnd(s) * 2.0 - 1.0, ph = 6.2831853 * rnd(s);
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    return vec3(r * cos(ph), z, r * sin(ph));
+}
+
+const uint SS = 2u;
+
+// The lawn (src/lawn.rs; an info with grid 0): a view per launch z, (azimuth, slope) = (z mod
+// azimuths, z / azimuths); its texel (u, v) is the line along the view through the point (u, v)
+// of the plane of the blade tips (the tile is baked between copies of itself, and the gutter
+// texels lie over the neighbouring copies: the views wrap). Stored: the height of the first blade
+// on the line (0 ground .. 1 tips), its coverage, colour and normal (world: the tile is not
+// turned), and how much of the sky it sees.
+void bakeLawn(ImpInfo info) {
+    float H = info.centerRadius.x, T = info.centerRadius.y;
+    vec2 nv = info.bmin.xy;
+    float res = info.bmin.z, gut = info.bmin.w;
+    uint az = uint(nv.x);
+    uvec2 cell = uvec2(gl_LaunchIDEXT.z % az, gl_LaunchIDEXT.z / az);
+    vec3 f = lawnFrameDir(vec2(cell), nv, info.centerRadius.zw);
+    float tile = res - 2.0 * gut;
+    uint rng = hash2(gl_LaunchIDEXT.xy + cell * uint(res)) ^ 0x51u;
+    uint hits = 0u;
+    vec3 alb = vec3(0.0), nsum = vec3(0.0);
+    float hsum = 0.0, vis = 0.0;
+    for (uint sy = 0u; sy < SS; ++sy)
+    for (uint sx = 0u; sx < SS; ++sx) {
+        vec2 uv = (vec2(gl_LaunchIDEXT.xy) + (vec2(sx, sy) + 0.5) / float(SS) - gut) / tile;
+        // from a little above the tips down to the ground
+        vec3 o = vec3(uv.x * T, H, uv.y * T) + f * (0.04 * H / f.y);
+        pl.t = -1.0;
+        pl.cone = vec2(0.0, T / tile / float(SS));
+        pl.sunVis = 1.0;
+        traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 0, 0, o, 0.0, -f, 1.04 * H / f.y, 0);
+        if (pl.t < 0.0) continue;
+        hits++;
+        alb += pl.albedo;
+        vec3 n = dot(pl.n, f) < 0.0 ? -pl.n : pl.n;
+        nsum += n;
+        vec3 q = o - f * pl.t;
+        hsum += clamp(q.y / H, 0.0, 1.0);
+        // how much sky the point sees past the blades around it (cosine-weighted, from above)
+        const uint VR = 4u;
+        for (uint k = 0u; k < VR; ++k) {
+            float u1 = rnd(rng), u2 = rnd(rng);
+            float r = sqrt(u1), ph = 6.2831853 * u2;
+            vec3 d = vec3(r * cos(ph), sqrt(max(1.0 - u1, 0.0)), r * sin(ph));
+            pl.t = -1.0;
+            traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 0, 0, q + vec3(0.0, 2e-4, 0.0), 0.0, d, 6.0 * H, 0);
+            vis += pl.t < 0.0 ? 1.0 / float(VR) : 0.0;
+        }
+    }
+    ivec2 at = ivec2(cell * uint(res) + gl_LaunchIDEXT.xy);
+    if (hits == 0u) {
+        imageStore(bakeAlbedo, at, vec4(0.0));
+        imageStore(bakeND, at, vec4(0.5, 0.5, 0.0, 0.0));
+        return;
+    }
+    float k = 1.0 / float(hits);
+    vec3 n = normalize(nsum + 1e-6);
+    imageStore(bakeAlbedo, at, vec4(sqrt(clamp(alb * k, 0.0, 1.0)), clamp(vis * k, 0.0, 1.0)));
+    imageStore(bakeND, at, vec4(octEncode(n) * 0.5 + 0.5, hsum * k, float(hits) / float(SS * SS)));
+}
+
+void main() {
+    ImpInfo info = imps[g.opts.w];
+    if (info.grid == 0u) {
+        bakeLawn(info);
+        return;
+    }
+    uint N = info.grid;
+    uvec2 res = uvec2(info.res & 0xFFFFu, info.res >> 16);
+    uvec2 cell = uvec2(gl_LaunchIDEXT.z % N, gl_LaunchIDEXT.z / N);
+    vec3 f = frameDir(vec2(cell), float(N));
+    vec3 r, u;
+    frameBasis(f, r, u);
+    vec3 c = info.centerRadius.xyz;
+    float R = info.centerRadius.w;
+    vec2 ext = info.frame.xy;
+    float texel = info.bmax.w;
+
+    vec3 alb = vec3(0.0), nsum = vec3(0.0);
+    float depth = 0.0, leafy = 0.0;
+    uint hits = 0u;
+    uint rng = hash2(gl_LaunchIDEXT.xy + cell * res) ^ 0x7f4au;
+    float aoSum = 0.0, vaSum = 0.0, vbySum = 0.0;
+    for (uint sy = 0u; sy < SS; ++sy)
+    for (uint sx = 0u; sx < SS; ++sx) {
+        vec2 uv = (vec2(gl_LaunchIDEXT.xy) + (vec2(sx, sy) + 0.5) / float(SS)) / vec2(res);
+        vec3 o = c + r * ((uv.x * 2.0 - 1.0) * ext.x) + u * ((uv.y * 2.0 - 1.0) * ext.y) + f * (1.2 * R);
+        pl.t = -1.0;
+        pl.cone = vec2(0.0, texel / float(SS));
+        traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 0, 0, o, 0.0, -f, 2.4 * R, 0);
+        if (pl.t < 0.0) continue;
+        hits++;
+        alb += pl.albedo;
+        vec3 n = dot(pl.n, f) < 0.0 ? -pl.n : pl.n;
+        nsum += n;
+        depth += dot(o - f * pl.t - c, f) / R;
+        leafy += (pl.flags & MAT_FOLIAGE) != 0u ? 1.0 : 0.0;
+        vec3 ng = dot(pl.ng, f) < 0.0 ? -pl.ng : pl.ng;
+        float mao = pl.ao;
+        vec3 p = o - f * pl.t;
+        // ambient occlusion: short rays round the normal
+        float occ = 0.0;
+        for (uint k = 0u; k < AO_RAYS; ++k) {
+            vis = 0u;
+            traceRayEXT(tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, 0, 0, 1, p + ng * 0.003, 0.0, cosineAround(n, rng), 0.12 * R, 1);
+            occ += 1.0 - float(vis);
+        }
+        aoSum += (1.0 - occ / float(AO_RAYS)) * mao;
+        // self-visibility through the whole plant in every direction, fitted as V(L) = a + b.L
+        float va = 0.0, vby = 0.0;
+        for (uint k = 0u; k < VIS_RAYS; ++k) {
+            vec3 dir = uniformSphere(rng);
+            float side = dot(ng, dir) >= 0.0 ? 1.0 : -1.0;
+            vis = 0u;
+            traceRayEXT(tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, 0, 0, 1, p + ng * side * 0.003, 0.0, dir, 2.2 * R, 1);
+            va += float(vis);
+            vby += float(vis) * dir.y;
+        }
+        vaSum += va / float(VIS_RAYS);
+        vbySum += vby * 3.0 / float(VIS_RAYS);
+    }
+    ivec2 at = ivec2(cell * res + gl_LaunchIDEXT.xy);
+    if (hits == 0u) {
+        imageStore(bakeAlbedo, at, vec4(0.0));
+        imageStore(bakeND, at, vec4(0.5, 0.5, 0.0, 0.0));
+        imageStore(bakeVis, at, vec4(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    float k = 1.0 / float(hits);
+    vec3 n = normalize(nsum + 1e-6);
+    // sky seen, cosine-weighted about up: a + 2/3 b.y
+    float sky = clamp(vaSum * k + (2.0 / 3.0) * vbySum * k, 0.0, 1.0);
+    imageStore(bakeVis, at, vec4(sky, clamp(length(nsum) * k, 0.0, 1.0), clamp(aoSum * k, 0.0, 1.0), 1.0));
+    imageStore(bakeAlbedo, at, vec4(sqrt(clamp(alb * k, 0.0, 1.0)), leafy * k));
+    imageStore(bakeND, at, vec4(octEncode(n) * 0.5 + 0.5, clamp(depth * k * 0.5 + 0.5, 0.0, 1.0), float(hits) / float(SS * SS)));
+}

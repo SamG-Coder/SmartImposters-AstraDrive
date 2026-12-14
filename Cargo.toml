@@ -1,0 +1,40 @@
+[workspace]
+members = ["vendor/akari"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+
+[workspace.dependencies]
+ash = "0.38"
+ash-window = "0.13"
+winit = "0.30"
+raw-window-handle = "0.6"
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+png = "0.17"
+fontdue = "0.9"
+
+[package]
+name = "astra-drive"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+description = "Night drive through a Blender city with the SmartImposter Vulkan renderer"
+repository = "https://github.com/SamG-Coder/SmartImposters-AstraDrive"
+[[bin]]
+name = "AstraDrive"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "0.15.3"
+akari = { path="vendor/akari" }
+glam = "0.33"
+anyhow.workspace = true
+png.workspace = true
+hidapi = {version="2.6", default-features=false, features=["windows-native"]}
+
+[profile.release]
+strip = true

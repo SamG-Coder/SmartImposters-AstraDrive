@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.blend binary
+*.ptt binary
+*.png binary
+*.pcm binary
+*.wav binary
+*.rmesh binary
+scene/** -text

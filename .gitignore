@@ -1,0 +1,11 @@
+/target/
+/assets/cache/
+/assets/dlss/
+/release/
+*.pdb
+*.log
+*.blend[0-9]*
+__pycache__/
+*.pyc
+*.dll
+*.exe

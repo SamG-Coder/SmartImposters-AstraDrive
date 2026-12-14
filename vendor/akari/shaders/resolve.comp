@@ -1,0 +1,470 @@
+#version 460
+// Supersampling resolve: the scene is traced at render scale (e.g. 2x2 rays per output pixel),
+// accumulated in HDR, then each output pixel is the area-weighted average of the hi-res texels it
+// covers. Samples are tonemapped *before* averaging so high-contrast edges (bright sky through
+// dark leaves) anti-alias cleanly instead of turning into blurry halos.
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D accumImg; // TAA history (already averaged)
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outImg;
+layout(set = 0, binding = 2, r32f) uniform readonly image2D viewzImg;    // view depth (render size)
+layout(set = 0, binding = 3) uniform GlobalsUBO { Globals g; };
+// the app's words (renderer FrameDesc::overlay): RealisticDrive's drops on the truck's glass
+// (raindrops.rs Glass::pack)
+layout(set = 0, binding = 4, std430) readonly buffer Overlay { uint ov[]; };
+
+layout(push_constant) uniform ResolvePC {
+    float scale;    // render pixels per output pixel (>= 1)
+    float invCount; // night vision amount 0..1 (Purkinje shift)
+    float exposure;
+    uint tonemap;   // 0 for debug views
+} pc;
+
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 srgbOetf(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+// HDR (pre-exposed, so mid grey is ~0.18) to display sRGB through a filmic curve. In dim light
+// colours lose saturation and shift towards blue, as night vision does (Purkinje), which keeps
+// auto-exposed nights reading as night.
+vec3 display(vec3 hdr) {
+    if (pc.tonemap == 0u) return clamp(hdr, 0.0, 1.0);
+    vec3 c = hdr * pc.exposure;
+    float night = pc.invCount; // (reused: 0 = day .. 1 = scotopic)
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, l * vec3(0.78, 0.9, 1.25), night * 0.6);
+    return srgbOetf(aces(c));
+}
+
+// ---------------------------------------------------------------- rain
+// Drawn here, after the denoiser (thin streaks and drops fixed to the truck are things it would
+// smear or ghost): falling drops, and drops on the truck's glass seen from the cab.
+float r_hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float r_hash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+float r_noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(r_hash(i), r_hash(i + vec2(1, 0)), f.x), mix(r_hash(i + vec2(0, 1)), r_hash(i + vec2(1, 1)), f.x), f.y);
+}
+
+bool hasVeh() { return g.veh[3].w > 0.0; }
+vec3 vehLocal(vec3 p) { vec3 d = p - g.veh[3].xyz; return vec3(dot(d, g.veh[0].xyz), dot(d, g.veh[1].xyz), dot(d, g.veh[2].xyz)); }
+vec3 vehDir(vec3 d) { return vec3(dot(d, g.veh[0].xyz), dot(d, g.veh[1].xyz), dot(d, g.veh[2].xyz)); }
+
+// a ray against a box: (near, far); near > far for a miss
+vec2 r_box(vec3 o, vec3 d, vec3 lo, vec3 hi) {
+    vec3 inv = 1.0 / (abs(d) + 1e-6) * sign(d + 1e-9);
+    vec3 a = (lo - o) * inv, b = (hi - o) * inv;
+    vec3 mn = min(a, b), mx = max(a, b);
+    return vec2(max(max(mn.x, mn.y), mn.z), min(min(mx.x, mx.y), mx.z));
+}
+
+// What a falling drop shows: a tiny lens, so a blurred view of mostly the sky, never darker than
+// what is behind it: against the sky nearly nothing; against the road, trees or the truck, a
+// faint grey-white. `a` how much.
+vec3 r_dropTint(vec3 c, float a) {
+    vec3 sky = vec3(0.92, 0.95, 1.0) * (0.5 / max(pc.exposure, 1e-6));
+    return mix(c, max(c, sky), clamp(a, 0.0, 1.0));
+}
+
+// Falling rain: drops in cells fixed in the air (falling with it, a little wind), each seen as the
+// streak it draws in the frame's time relative to the camera, so drops stream past a moving
+// truck. Not inside the cab (its box), nor behind whatever is nearer (the view depth); out of
+// focus (gone) within a metre or so of the eye, or of the glass when looking out of the cab.
+vec3 r_falling(vec3 c, vec3 dir, float sceneZ) {
+    float amount = g.weather.y;
+    float t = g.camPos.w;
+    float dt = hasVeh() ? clamp(g.veh[1].w, 1.0 / 240.0, 1.0 / 20.0) : 1.0 / 60.0;
+    vec3 vDrop = vec3(1.2, -9.0, 0.4);
+    // (the drop's path in the frame, as the camera saw it: its own fall less the camera's move,
+    // with the shutter open about half the frame)
+    vec3 rel = (vDrop * dt - (g.camPos.xyz - g.prevPos.xyz)) * 0.5;
+    float fwdDot = max(dot(dir, g.camFwd.xyz), 1e-3);
+    float tMax = min(sceneZ / fwdDot, 16.0);
+    vec2 cab = vec2(1.0, -1.0);
+    float near = 0.0;                                // where focus starts (beyond the glass in the cab)
+    if (hasVeh()) {
+        cab = r_box(vehLocal(g.camPos.xyz), vehDir(dir), g.veh[4].xyz, g.veh[5].xyz);
+        if (cab.x < 0.0 && cab.y > 0.0) near = cab.y;
+    }
+    float tMin = near + 0.6;
+    if (tMin >= tMax) return c;
+    // the grid falls (and drifts) with the rain: march the ray in its frame
+    const float C = 0.3;
+    vec3 o = g.camPos.xyz - vDrop * t;
+    float pixAng = 2.0 * g.camUp.w / float(imageSize(outImg).y);
+    float cover = 0.0;
+    vec3 pos = o + dir * tMin;
+    ivec3 cell = ivec3(floor(pos / C));
+    vec3 stepv = sign(dir);
+    vec3 dsafe = dir + vec3(1e-9);
+    vec3 tDelta = abs(C / dsafe);
+    vec3 nextB = (vec3(cell) + max(stepv, vec3(0.0))) * C;
+    vec3 tNext = tMin + (nextB - pos) / dsafe;
+    float density = mix(0.3, 0.9, amount);
+    for (int k = 0; k < 120; ++k) {
+        float tc = min(min(tNext.x, tNext.y), tNext.z);
+        vec3 cf = vec3(cell);
+        float h = r_hash3(cf);
+        if (h < density) {
+            vec3 dp = (cf + vec3(r_hash3(cf + 1.3), r_hash3(cf + 2.7), r_hash3(cf + 4.1))) * C;
+            float r = mix(0.0007, 0.0024, pow(r_hash3(cf + 7.9), 2.0));
+            vec3 a = dp - o, s = -rel * mix(0.8, 1.2, h);
+            float ss = dot(s, s), ds = dot(dir, s), da = dot(dir, a), sa = dot(s, a);
+            float den = max(ss - ds * ds, 1e-9);
+            float u = clamp((ds * da - sa) / den, 0.0, 1.0);
+            vec3 q = a + s * u;
+            float along = dot(q, dir);
+            bool inCab = along > cab.x && along < cab.y;
+            if (along > tMin && along < tMax && !inCab) {
+                float dist = length(q - dir * along);
+                // (out of focus near: wider and fainter)
+                float blur = 0.004 * smoothstep(near + 3.0, near + 0.6, along);
+                float wide = max(r + blur, pixAng * along * 0.6);
+                float lenW = length(s - dir * dot(s, dir)) + 2.0 * r;
+                float k1 = (1.0 - smoothstep(0.0, wide, dist)) * min(r / wide, 1.0) * min(6.0 * r / lenW, 1.0);
+                float focus = smoothstep(tMin, tMin + 1.5, along) * (1.0 - 0.6 * smoothstep(8.0, 16.0, along));
+                cover = max(cover, k1 * focus * mix(0.5, 1.0, r_hash3(cf + 9.2)));
+            }
+        }
+        if (tc > tMax) break;
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z) { cell.x += int(stepv.x); tNext.x += tDelta.x; }
+        else if (tNext.y <= tNext.z) { cell.y += int(stepv.y); tNext.y += tDelta.y; }
+        else { cell.z += int(stepv.z); tNext.z += tDelta.z; }
+    }
+    return r_dropTint(c, cover * mix(0.4, 0.75, amount));
+}
+
+// The simulated drops on pane `pane` (raindrops.rs) round (uv), metres on it: each a lens showing
+// what is behind it turned over and blurred (the eye is focused down the road: soft edges), a
+// little darker at its rim, a glint of the sky high on it; a running drop drawn out along its way.
+vec3 r_drops(vec3 c, vec2 px, int pane, vec2 uv, float pix, float glassZ) {
+    if (ov.length() < 2 || int(ov[0]) <= pane) return c;
+    int h = 1 + 8 * pane;
+    vec2 lo = vec2(uintBitsToFloat(ov[h]), uintBitsToFloat(ov[h + 1]));
+    float cs = uintBitsToFloat(ov[h + 2]);
+    ivec2 n = ivec2(ov[h + 3], ov[h + 4]);
+    uint cellBase = ov[h + 5], dropBase = ov[h + 6];
+    ivec2 cc = ivec2(floor((uv - lo) / cs));
+    if (any(lessThan(cc, ivec2(0))) || any(greaterThanEqual(cc, n))) return c;
+    uint ci = cellBase + 2u * uint(cc.y * n.x + cc.x);
+    uint first = ov[ci], count = min(ov[ci + 1u], 24u);
+    ivec2 is = imageSize(accumImg);
+    vec3 col = c;
+    for (uint k = 0u; k < count; ++k) {
+        uint di = dropBase + 6u * ov[first + k];
+        vec2 at = vec2(uintBitsToFloat(ov[di]), uintBitsToFloat(ov[di + 1u]));
+        float r = uintBitsToFloat(ov[di + 2u]);
+        float packed = uintBitsToFloat(ov[di + 3u]);
+        float mud = floor(packed / 10.0) / 9.0;
+        float stretch = packed - 10.0 * floor(packed / 10.0);
+        vec2 dir = vec2(uintBitsToFloat(ov[di + 4u]), uintBitsToFloat(ov[di + 5u]));
+        vec2 d = uv - at;
+        float along = dot(d, dir);
+        float acrossD = dot(d, vec2(-dir.y, dir.x));
+        float edge = max(2.0 * pix / max(r, 1e-5), 0.2);
+        // a running drop's wet trail behind its head: a thin film, nearly clear, that only warps
+        // what is behind it a little, its edges a shade darker (not a stretched lens)
+        if (stretch > 1.05 && along < 0.0) {
+            float len = r * (stretch - 1.0) * 3.0;
+            float tt2 = clamp(-along / max(len, 1e-5), 0.0, 1.0);
+            float w = r * mix(0.55, 0.15, tt2);
+            float a2 = abs(acrossD) / max(w, 1e-5);
+            float film = (1.0 - smoothstep(1.0 - edge, 1.0 + edge, a2)) * (1.0 - tt2);
+            if (film > 0.0 && -along < len) {
+                vec2 sp = px + vec2(-acrossD / max(w, 1e-5), 0.0) * 1.5;
+                vec3 behind = imageLoad(accumImg, clamp(ivec2(sp * pc.scale), ivec2(0), is - 1)).rgb;
+                vec3 trail = mix(behind, behind * 0.8, smoothstep(0.6, 1.0, a2));
+                // (a muddy trail: a brown smear)
+                trail = mix(trail, trail * vec3(0.7, 0.58, 0.42) + vec3(0.06, 0.045, 0.03) * (0.5 / max(pc.exposure, 1e-6)) * 0.3, mud * 0.8);
+                col = mix(col, trail, film * 0.6);
+            }
+        }
+        // the head: round
+        vec2 dl = vec2(acrossD, along);
+        float rr = length(dl) / max(r, 1e-5);
+        float inside = 1.0 - smoothstep(1.0 - edge, 1.0 + edge, rr);
+        if (inside <= 0.0) continue;
+        vec2 slope = dl / max(r, 1e-5);
+        float zc = sqrt(max(1.0 - min(dot(slope, slope), 1.0), 0.0));
+        float rpx = r / max(pix, 1e-6);
+        // a drop is a wide-angle lens: it shows some 70 degrees round about, turned over (its top
+        // shows the ground below the horizon, its bottom the sky), shrunk and blurred: what makes
+        // drops stand out against a grey sky
+        float F = float(imageSize(outImg).y) / (2.0 * g.camUp.w);   // pixels for a tangent of 1
+        vec2 look = px + vec2(-slope.x, slope.y) * F * 0.35;
+        // (what the drop sees is outside: where its look lands on the cabin (nearer than the
+        // glass), it sees what is straight behind it instead)
+        ivec2 zsz = imageSize(viewzImg);
+        vec3 seen = vec3(0.0);
+        for (int s = 0; s < 5; ++s) {
+            vec2 o2 = s == 4 ? vec2(0.0) : (vec2(float(s & 1), float(s >> 1)) * 2.0 - 1.0) * 2.5;
+            vec2 sp = look + o2;
+            float zz = imageLoad(viewzImg, clamp(ivec2(sp / vec2(imageSize(outImg)) * vec2(zsz)), ivec2(0), zsz - 1)).r;
+            seen += zz < glassZ ? c : imageLoad(accumImg, clamp(ivec2(sp * pc.scale), ivec2(0), is - 1)).rgb;
+        }
+        seen *= 0.2;
+        float rim = smoothstep(0.55, 1.0, rr);
+        vec3 drop = mix(seen, seen * 0.6, rim * 0.5);
+        // (muddy water: the silt in it clouds the lens, tan, thickest at its rim as it dries)
+        vec3 silt = vec3(0.36, 0.29, 0.2) * (0.5 / max(pc.exposure, 1e-6)) * 0.5;
+        drop = mix(drop, mix(drop * vec3(0.78, 0.66, 0.5), silt, 0.5 + 0.3 * rim), mud);
+        vec2 gl = slope - vec2(-0.3, 0.45);
+        drop += vec3(0.92, 0.95, 1.0) * (0.5 / max(pc.exposure, 1e-6)) * 0.35 * exp(-dot(gl, gl) / 0.03) * zc;
+        col = mix(col, drop, inside * mix(0.55, 0.85, mud));
+    }
+    return col;
+}
+
+// Drops on the glass seen from the cab: the windscreen (its fitted skin, in the truck's frame;
+// at speed the air pushes them up it) and the side windows (back along them).
+vec3 r_glass(vec3 c, vec2 px, vec3 dir, float sceneZ) {
+    if (!hasVeh()) return c;
+    vec3 ol = vehLocal(g.camPos.xyz), dl = vehDir(dir);
+    vec2 cab = r_box(ol, dl, g.veh[4].xyz, g.veh[5].xyz);
+    if (cab.x > 0.0 || cab.y <= 0.0) return c;       // (only from inside the cab)
+    float speed = g.veh[0].w;
+    float fwdDot = dot(dir, g.camFwd.xyz);
+    float pixAng = 2.0 * g.camUp.w / float(imageSize(outImg).y);
+    vec3 exitP = ol + dl * cab.y;
+    if (abs(exitP.x) > g.veh[5].x - 2e-3) {
+        // a side window: the pane near the box's side (it leans in a little), drops on its outside
+        float side = sign(exitP.x);
+        float tt = cab.y;
+        vec3 q = ol + dl * tt;
+        if (q.y < 1.26 || q.y > 1.98 || q.z < -1.78 || q.z > 1.02) return c;
+        if (sceneZ < tt * fwdDot + 0.04) return c;
+        return r_drops(c, px, side < 0.0 ? 1 : 2, vec2(q.z, q.y), pixAng * tt, tt * fwdDot + 0.1);
+    }
+    // the windscreen
+    vec3 po = g.veh[6].xyz, n = g.veh[7].xyz;
+    vec3 sv = vec3(0.0, -n.z, n.y);
+    vec4 k = g.veh[8];
+    float dn = dot(dl, n);
+    if (dn <= 1e-3) return c;
+    float tt = (k.x - dot(ol - po, n)) / dn;
+    float x = 0.0, v = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec3 q = ol + dl * tt;
+        x = q.x - po.x;
+        v = dot(q - po, sv);
+        float want = k.x + k.y * x * x + k.z * v + k.w * v * v + g.veh[7].w * x * x * x * x;
+        tt += (want - dot(q - po, n)) / dn;
+    }
+    if (tt <= 0.0 || abs(x) > g.veh[6].w || v < g.veh[9].x || v > g.veh[9].y) return c;
+    if (sceneZ < tt * fwdDot + 0.06) return c;
+    float glassZ = tt * fwdDot + 0.1;
+    return r_drops(c, px, 0, vec2(x, v), pixAng * tt, glassZ);
+}
+
+// The truck's screens (dash.rs): drawn on their surfaces (in the truck's frame) after the
+// denoiser, which would smear a moving needle and changing digits; at a real screen's brightness
+// (cd/m2: renderer units of 1e5 cd/m2, pre-exposed), behind whatever is in front of them (the
+// steering wheel), filtered when they are seen smaller than their pixels.
+vec3 r_screens(vec3 c, vec3 dir, float sceneZ) {
+    if (!hasVeh() || ov.length() < 2 || ov[0] == 0u) return c;
+    uint slot = 1u + 8u * ov[0];
+    slot += 1u + 5u * ov[slot];
+    uint o = ov[slot];
+    if (o == 0u) return c;
+    uvec2 sz0 = uvec2(ov[o], ov[o + 1u]);
+    uint px0 = o + 2u;
+    uint m = px0 + sz0.x * sz0.y;
+    uvec2 sz1 = uvec2(ov[m], ov[m + 1u]);
+    uint px1 = m + 2u;
+    uint geo = px1 + sz1.x * sz1.y;
+    vec3 ol = vehLocal(g.camPos.xyz), dl = vehDir(dir);
+    float fwdDot = dot(dir, g.camFwd.xyz);
+    float pixAng = 2.0 * g.camUp.w / float(imageSize(outImg).y);
+    for (uint k = 0u; k < 2u; ++k) {
+        uint q = geo + 15u * k;
+        vec3 P = vec3(uintBitsToFloat(ov[q]), uintBitsToFloat(ov[q + 1u]), uintBitsToFloat(ov[q + 2u]));
+        vec3 N = vec3(uintBitsToFloat(ov[q + 3u]), uintBitsToFloat(ov[q + 4u]), uintBitsToFloat(ov[q + 5u]));
+        vec4 sr = vec4(uintBitsToFloat(ov[q + 6u]), uintBitsToFloat(ov[q + 7u]), uintBitsToFloat(ov[q + 8u]), uintBitsToFloat(ov[q + 9u]));
+        vec4 tr = vec4(uintBitsToFloat(ov[q + 10u]), uintBitsToFloat(ov[q + 11u]), uintBitsToFloat(ov[q + 12u]), uintBitsToFloat(ov[q + 13u]));
+        float nits = uintBitsToFloat(ov[q + 14u]);
+        float den = dot(dl, N);
+        if (abs(den) < 1e-4) continue;
+        float tt = dot(P - ol, N) / den;
+        if (tt <= 0.0) continue;
+        vec3 d = ol + dl * tt - P;
+        float s = dot(sr.xyz, d) + sr.w, t = dot(tr.xyz, d) + tr.w;
+        if (s < 0.0 || s > 1.0 || t < 0.0 || t > 1.0) continue;
+        // (the wheel or a hand in front of it)
+        if (sceneZ < tt * fwdDot - 0.015) continue;
+        uvec2 sz = k == 0u ? sz0 : sz1;
+        uint base = k == 0u ? px0 : px1;
+        // texels a pixel spans: box-filter that many (up to 4 x 4)
+        float fp = pixAng * tt * max(length(sr.xyz) * float(sz.x), length(tr.xyz) * float(sz.y));
+        int nk = clamp(int(ceil(fp)), 1, 4);
+        // (the screens' texture runs bottom-up on the model)
+        vec2 at = vec2(s * float(sz.x), (1.0 - t) * float(sz.y));
+        vec3 acc = vec3(0.0);
+        for (int y = 0; y < nk; ++y) {
+            for (int x = 0; x < nk; ++x) {
+                vec2 tp = at + (vec2(float(x), float(y)) + 0.5) / float(nk) * fp - 0.5 * fp;
+                // (bilinear between the four texels round it: sharp edges without stair-steps)
+                vec2 f = tp - 0.5;
+                ivec2 i0 = ivec2(floor(f));
+                vec2 w = f - vec2(i0);
+                vec3 q4 = vec3(0.0);
+                for (int j = 0; j < 4; ++j) {
+                    ivec2 ti = clamp(i0 + ivec2(j & 1, j >> 1), ivec2(0), ivec2(sz) - 1);
+                    vec3 v = pow(unpackUnorm4x8(ov[base + uint(ti.y) * sz.x + uint(ti.x)]).rgb, vec3(2.2));
+                    q4 += v * ((j & 1) == 1 ? w.x : 1.0 - w.x) * ((j >> 1) == 1 ? w.y : 1.0 - w.y);
+                }
+                acc += q4;
+            }
+        }
+        acc /= float(nk * nk);
+        // (an LCD's black is a faint glow, not black)
+        acc = max(acc, vec3(0.00015));
+        return c + acc * nits * 1e-5 * g.sky.w;
+    }
+    return c;
+}
+
+float r_vnoise3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = mix(mix(r_hash3(i), r_hash3(i + vec3(1, 0, 0)), f.x), mix(r_hash3(i + vec3(0, 1, 0)), r_hash3(i + vec3(1, 1, 0)), f.x), f.y);
+    float b = mix(mix(r_hash3(i + vec3(0, 0, 1)), r_hash3(i + vec3(1, 0, 1)), f.x), mix(r_hash3(i + vec3(0, 1, 1)), r_hash3(i + vec3(1, 1, 1)), f.x), f.y);
+    return mix(a, b, f.z);
+}
+
+// The spray the truck throws up wading (RealisticDrive spray.rs): puffs of spray, each full of drops.
+// The drops are drawn one by one: in a fine lattice that flies with its puff, a cell holds a drop
+// as often as the puff is dense there (thickest in its middle); each is seen as the streak it
+// draws while the shutter is open (its own flight less the camera's), a tiny lens: the sky and the
+// sun glinting off it, what is behind showing through it a little brighter. Where the drops are
+// thickest, a faint veil of the finest of them. Not behind what is nearer; not under the water.
+vec3 r_spray(vec3 c, vec2 px, vec3 dir, float sceneZ) {
+    if (!hasVeh() || ov.length() < 2) return c;
+    uint slot = 1u + 8u * ov[0];
+    slot += 1u + 5u * ov[slot];
+    uint o = ov[slot + 1u];
+    if (o == 0u || o >= uint(ov.length())) return c;
+    uint n = min(ov[o], 192u);
+    float fwdDot = max(dot(dir, g.camFwd.xyz), 1e-3);
+    float tScene = sceneZ / fwdDot;
+    vec3 org = g.camPos.xyz;
+    float dt = clamp(g.veh[1].w, 1.0 / 240.0, 1.0 / 20.0);
+    vec3 camMove = g.camPos.xyz - g.prevPos.xyz;
+    float pixAng = 2.0 * g.camUp.w / float(imageSize(outImg).y);
+    float cover = 0.0, veil = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        uint q = o + 1u + 12u * i;
+        vec3 p = vec3(uintBitsToFloat(ov[q]), uintBitsToFloat(ov[q + 1u]), uintBitsToFloat(ov[q + 2u]));
+        float r = uintBitsToFloat(ov[q + 3u]), dens = uintBitsToFloat(ov[q + 4u]);
+        float seed = uintBitsToFloat(ov[q + 5u]), life = uintBitsToFloat(ov[q + 6u]), floorY = uintBitsToFloat(ov[q + 7u]);
+        vec3 v = vec3(uintBitsToFloat(ov[q + 8u]), uintBitsToFloat(ov[q + 9u]), uintBitsToFloat(ov[q + 10u]));
+        float age = uintBitsToFloat(ov[q + 11u]);
+        vec3 a = p - org;
+        float tc = dot(a, dir);
+        float R = r * 1.5;
+        float d2 = dot(a, a) - tc * tc;
+        if (tc < 0.3 || d2 > R * R) continue;
+        float h = sqrt(R * R - d2);
+        float t0 = max(tc - h, 0.3), t1 = min(tc + h, tScene);
+        if (t1 <= t0) continue;
+        // (a faint veil of the finest drops through its thick middle)
+        veil += dens * exp(-d2 / (r * r)) * (t1 - t0) * 0.12 * (1.0 - life);
+        // the lattice of drops, in the puff's own frame (it flies with it): march the ray's chord
+        // through its cells
+        float C = 0.06 + 0.06 * life;
+        vec3 off = p - v * age;
+        vec3 rel = (v * dt - camMove) * 0.5;
+        vec3 pos = org + dir * t0 - off;
+        ivec3 cell = ivec3(floor(pos / C));
+        vec3 stepv = sign(dir);
+        vec3 dsafe = dir + vec3(1e-9);
+        vec3 tDelta = abs(C / dsafe);
+        vec3 tNext = t0 + ((vec3(cell) + max(stepv, vec3(0.0))) * C - pos) / dsafe;
+        for (int k = 0; k < 48; ++k) {
+            vec3 cf = vec3(cell) + seed * 17.0;
+            vec3 dp = (vec3(cell) + vec3(r_hash3(cf + 1.3), r_hash3(cf + 2.7), r_hash3(cf + 4.1))) * C + off;
+            vec3 rp = dp - p;
+            float here = dens * exp(-dot(rp, rp) / (r * r)) * 0.5;
+            if (r_hash3(cf) < here && dp.y > floorY) {
+                // (sizes from fine drops to blobs: the big ones young, near where it was thrown)
+                float rd = mix(0.0012, mix(0.006, 0.02, 1.0 - life), pow(r_hash3(cf + 7.9), 4.0));
+                vec3 aa = dp - org, s = -rel;
+                float ss = dot(s, s), ds = dot(dir, s), da = dot(dir, aa), sa = dot(s, aa);
+                float den = max(ss - ds * ds, 1e-9);
+                float u = clamp((ds * da - sa) / den, 0.0, 1.0);
+                vec3 qq = aa + s * u;
+                float along = dot(qq, dir);
+                if (along > 0.3 && along < tScene) {
+                    float dist = length(qq - dir * along);
+                    float wide = max(rd, pixAng * along * 0.55);
+                    float lenW = length(s - dir * dot(s, dir)) + 2.0 * rd;
+                    float k1 = (1.0 - smoothstep(0.0, wide, dist)) * min(rd / wide, 1.0) * min(5.0 * rd / lenW, 1.0);
+                    cover = max(cover, k1 * mix(0.6, 1.0, r_hash3(cf + 9.2)) * (1.0 - 0.5 * life));
+                }
+            }
+            float tcn = min(min(tNext.x, tNext.y), tNext.z);
+            if (tcn > t1) break;
+            if (tNext.x <= tNext.y && tNext.x <= tNext.z) { cell.x += int(stepv.x); tNext.x += tDelta.x; }
+            else if (tNext.y <= tNext.z) { cell.y += int(stepv.y); tNext.y += tDelta.y; }
+            else { cell.z += int(stepv.z); tNext.z += tDelta.z; }
+        }
+    }
+    if (cover <= 0.0 && veil <= 1e-4) return c;
+    vec3 sun = g.sunDir.xyz;
+    float lvl = 0.5 / max(pc.exposure, 1e-6);
+    float sunUp = step(0.0, g.sunDir.w) * clamp(sun.y * 2.0, 0.0, 1.0);
+    float toSun = pow(max(dot(dir, sun), 0.0), 3.0);
+    // a drop: the bright sky in it, and the sun's glint, the scene through it a little lighter
+    // (muddy water: its body tan, what is behind seen through it; the sky and sun glint off it)
+    vec3 drop = c * vec3(0.95, 0.88, 0.76) * 0.85 + vec3(0.55, 0.48, 0.38) * lvl * 0.35 * (0.6 + 0.4 * sunUp) + vec3(1.0, 0.96, 0.88) * lvl * 1.8 * toSun * sunUp;
+    vec3 col = mix(c, drop, clamp(cover, 0.0, 1.0));
+    // the veil: a little milky, brown with the silt
+    float va = 1.0 - exp(-veil);
+    return mix(col, vec3(0.72, 0.66, 0.56) * lvl * (0.5 + 0.5 * sunUp) * (1.0 + toSun), va * 0.5);
+}
+
+vec3 rain(vec3 c, vec2 px, vec2 size) {
+    if (!hasVeh() && g.weather.y <= 0.0 && g.weather.x <= 0.0) return c;
+    vec2 ndc = (px / size) * 2.0 - 1.0;
+    vec3 dir = normalize(g.camFwd.xyz + g.camRight.xyz * (ndc.x * g.camRight.w) - g.camUp.xyz * (ndc.y * g.camUp.w));
+    ivec2 zs = imageSize(viewzImg);
+    float sceneZ = imageLoad(viewzImg, clamp(ivec2(px / size * vec2(zs)), ivec2(0), zs - 1)).r;
+    c = r_screens(c, dir, sceneZ);
+    c = r_spray(c, px, dir, sceneZ);
+    if (g.weather.y <= 0.0 && g.weather.x <= 0.0 && (ov.length() < 2 || ov[0] == 0u)) return c;
+    if (g.weather.y > 0.0) c = r_falling(c, dir, sceneZ);
+    return r_glass(c, px, dir, sceneZ);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(outImg);
+    if (any(greaterThanEqual(p, outSize))) return;
+    ivec2 inSize = imageSize(accumImg);
+
+    // Footprint of this output pixel in render pixels: [lo, hi)
+    vec2 lo = vec2(p) * pc.scale;
+    vec2 hi = lo + pc.scale;
+    ivec2 i0 = ivec2(floor(lo));
+    ivec2 i1 = min(ivec2(ceil(hi)) - 1, inSize - 1);
+
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = i0.y; y <= i1.y; ++y) {
+        float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+        for (int x = i0.x; x <= i1.x; ++x) {
+            float wx = min(hi.x, float(x + 1)) - max(lo.x, float(x));
+            float w = max(wx, 0.0) * max(wy, 0.0);
+            sum += display(rain(imageLoad(accumImg, ivec2(x, y)).rgb, (vec2(x, y) + 0.5) / pc.scale, vec2(outSize))) * w;
+            wsum += w;
+        }
+    }
+    imageStore(outImg, p, vec4(sum / max(wsum, 1e-6), 1.0));
+}
